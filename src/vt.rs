@@ -1199,7 +1199,7 @@ impl VtTerminal {
 
         // argv から、環境を整えた CommandBuilder を作る（成功／フォールバックで
         // 同じ環境設定を使うためクロージャに切り出す）。
-        let build_cmd = |argv: &[String]| -> CommandBuilder {
+        let build_cmd = |argv: &[String], cwd: &std::path::Path| -> CommandBuilder {
             let mut cmd = CommandBuilder::new(&argv[0]);
             for arg in &argv[1..] {
                 cmd.arg(arg);
@@ -1248,15 +1248,29 @@ impl VtTerminal {
 
         // 指定コマンドの起動に失敗（例: Windows で `claude` が .cmd シムのため
         // CreateProcess が解決できない）しても、落とさず既定シェルへフォールバックする。
-        let mut child = match pair.slave.spawn_command(build_cmd(&requested)) {
-            Ok(child) => child,
-            Err(err) => {
-                log::error!("failed to spawn {requested:?}: {err}; falling back to shell");
-                pair.slave
-                    .spawn_command(build_cmd(&crate::TOYTERM_CONFIG.shell))
-                    .expect("spawn shell")
+        // 作業フォルダに入れない場合（例: sudo で別ユーザーになったペインで分割し、
+        // 権限のないフォルダを引き継いだ）も、ホームフォルダで起動し直す。
+        let shell = &crate::TOYTERM_CONFIG.shell;
+        let home = crate::launcher::home_dir();
+        let mut attempts: Vec<(&[String], &std::path::Path)> =
+            vec![(&requested, cwd), (shell, cwd)];
+        if let Some(home) = home.as_deref().filter(|h| *h != cwd) {
+            attempts.push((&requested, home));
+            attempts.push((shell, home));
+        }
+        let mut spawned = None;
+        for (argv, dir) in attempts {
+            match pair.slave.spawn_command(build_cmd(argv, dir)) {
+                Ok(child) => {
+                    spawned = Some(child);
+                    break;
+                }
+                Err(err) => {
+                    log::error!("failed to spawn {argv:?} in {}: {err}", dir.display());
+                }
             }
-        };
+        }
+        let mut child = spawned.expect("spawn shell");
         let killer = child.clone_killer();
         // 回収スレッドに move する前に PID を控える（cwd 追従に使う）。
         let child_pid = child.process_id();
@@ -2628,6 +2642,30 @@ mod tests {
                 unsplit,
                 "diagnostic mode changed at byte split {split}"
             );
+        }
+    }
+
+    /// 入れないフォルダ（権限なし）で起動しても panic せずホームで起動する。
+    /// 別ユーザーのフォルダにいるペインを分割すると、以前はここで落ちていた。
+    #[cfg(unix)]
+    #[test]
+    fn spawn_in_inaccessible_cwd_falls_back_instead_of_panicking() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gototerm-noaccess-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // root では権限が効かないので検証にならない
+        let blocked = std::fs::read_dir(&dir).is_err();
+
+        let command = vec!["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()];
+        let result = std::panic::catch_unwind(|| {
+            VtTerminal::new(20, 4, 9, 18, &dir, Some(&command));
+        });
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        if blocked {
+            assert!(result.is_ok(), "spawn in inaccessible cwd panicked");
         }
     }
 
