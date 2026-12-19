@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "gototerm"
-version = "0.6.33"
+version = "0.6.34"
 dependencies = [
  "alacritty_terminal",
  "arboard",
