@@ -8,8 +8,33 @@ MAX_BYTES=65536
 # ヘッダ込みでも 4KB を大きく下回るサイズに抑える（8192 では Windows で届かなかった）。
 CHUNK_BYTES=2048
 
+# 通知の書き込み先の端末。/dev/tty は権限があっても開けないことがある
+# （Claude Code のフックは制御端末なしで動く）。そのときは親をたどり、
+# 先に端末をつかんでいるプロセス（claude やシェル）の端末へ書く。
+TTY_PATH=
 has_tty() {
-    [ -w /dev/tty ]
+    if ( : > /dev/tty ) 2>/dev/null; then
+        TTY_PATH=/dev/tty
+        return 0
+    fi
+    pid=$PPID
+    depth=0
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ] && [ "$depth" -lt 16 ]; do
+        for fd in 0 1 2; do
+            target=$(readlink "/proc/$pid/fd/$fd" 2>/dev/null)
+            case "$target" in
+                /dev/pts/*|/dev/tty[0-9]*)
+                    if ( : > "$target" ) 2>/dev/null; then
+                        TTY_PATH=$target
+                        return 0
+                    fi
+                    ;;
+            esac
+        done
+        pid=$(sed -n 's/.*) [A-Za-z] \([0-9][0-9]*\) .*/\1/p' "/proc/$pid/stat" 2>/dev/null)
+        depth=$((depth + 1))
+    done
+    return 1
 }
 
 b64() {
@@ -22,7 +47,7 @@ b64_arg() {
 
 emit() {
     has_tty || return 0
-    printf '%s%s%s' "$OSC_START" "$1" "$OSC_END" > /dev/tty
+    printf '%s%s%s' "$OSC_START" "$1" "$OSC_END" > "$TTY_PATH"
 }
 
 send_event() {
